@@ -1,0 +1,73 @@
+name: Editor benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            lvce_pattern: lvce-*_arm64.dmg
+          - os: ubuntu-latest
+            lvce_pattern: Lvce-*_amd64.AppImage
+          - os: windows-latest
+            lvce_pattern: Lvce-Setup-*-x64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Download editor releases
+        shell: bash
+        run: |
+          mkdir -p downloads applications
+          gh release download --repo lvce-editor/lvce-editor --pattern '${{ matrix.lvce_pattern }}' --dir downloads
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            curl --fail --location --retry 3 --output downloads/vscode.zip 'https://update.code.visualstudio.com/latest/darwin-universal/stable'
+            unzip -q downloads/vscode.zip -d applications
+            hdiutil attach "$(find downloads -name '*.dmg' -print -quit)" -nobrowse -mountpoint /Volumes/Lvce
+            cp -R /Volumes/Lvce/*.app applications/
+            hdiutil detach /Volumes/Lvce
+            echo "VSCODE=applications/Visual Studio Code.app/Contents/MacOS/Electron" >> "$GITHUB_ENV"
+            echo "LVCE=$(find applications -path '*Lvce*.app/Contents/MacOS/*' -type f | head -1)" >> "$GITHUB_ENV"
+          elif [[ "${{ runner.os }}" == "Windows" ]]; then
+            curl --fail --location --retry 3 --output downloads/vscode.zip 'https://update.code.visualstudio.com/latest/win32-x64-archive/stable'
+            7z x downloads/vscode.zip -oapplications
+            7z x "$(find downloads -name '*.exe' -print -quit)" -oapplications/lvce
+            echo "VSCODE=$(find applications -iname 'Code.exe' | head -1)" >> "$GITHUB_ENV"
+            echo "LVCE=$(find applications/lvce -iname 'Lvce Editor.exe' | head -1)" >> "$GITHUB_ENV"
+          else
+            curl --fail --location --retry 3 --output downloads/vscode.tar.gz 'https://update.code.visualstudio.com/latest/linux-x64/stable'
+            tar -xzf downloads/vscode.tar.gz -C applications
+            chmod +x "$(find downloads -name '*.AppImage' -print -quit)"
+            "$(find downloads -name '*.AppImage' -print -quit)" --appimage-extract
+            mv squashfs-root applications/lvce
+            echo "VSCODE=$(find applications -type f -name code | head -1)" >> "$GITHUB_ENV"
+            echo "LVCE=$(find applications/lvce -maxdepth 1 -type f -perm -111 | head -1)" >> "$GITHUB_ENV"
+          fi
+      - name: Run benchmark
+        shell: bash
+        run: |
+          runner=''
+          if [[ "${{ runner.os }}" == "Linux" ]]; then runner='xvfb-run --auto-servernum'; fi
+          test -n "$VSCODE" && test -n "$LVCE"
+          $runner node scripts/benchmark.mjs --label 'VS Code' --command "$VSCODE" --workspace fixtures/workspace --runs 10 --idle-ms 8000
+          $runner node scripts/benchmark.mjs --label 'LVCE Editor' --command "$LVCE" --workspace fixtures/workspace --runs 10 --idle-ms 8000
+      - name: Summarize
+        if: always()
+        run: node scripts/summarize.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: results/
